@@ -12,10 +12,10 @@ app.use(express.json());
 
 const cacheController = new CacheController();
 
-// Target route for LLM Semantic Cache Gateway
-app.post("/api/v1/chat", cacheController.handlePrompt);
+app.post("/api/v1/chat", (req: Request, res: Response, next: NextFunction) => {
+  cacheController.handlePrompt(req, res, next).catch(next);
+});
 
-// Global Error Handler Middleware
 app.use((err: any, req: Request, res: Response, next: NextFunction) => {
   console.error("Unhandled Error:", err.message || err);
   res.status(500).json({
@@ -24,14 +24,12 @@ app.use((err: any, req: Request, res: Response, next: NextFunction) => {
   });
 });
 
-// Start the Express server
 const server = app.listen(PORT, () => {
   console.log(
     `[server]: Semantic Cache Gateway is running on http://localhost:${PORT}`,
   );
 });
 
-// Handle graceful shutdown for Prisma client disconnect
 const shutdown = async () => {
   console.log("\n[server]: Shutting down gracefully...");
   server.close(async () => {
