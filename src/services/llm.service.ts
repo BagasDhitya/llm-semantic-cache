@@ -14,7 +14,7 @@ export class LLMService {
   public async getCompletion(prompt: string): Promise<LLMResponse> {
     try {
       const response = await openRouterClient.post("/chat/completions", {
-        model: "meta-llama/llama-3-8b-instruct:free", // You can change this to any preferred model
+        model: "openrouter/free", // You can change this to any preferred model
         messages: [
           {
             role: "user",
