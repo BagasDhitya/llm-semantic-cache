@@ -11,6 +11,7 @@ if (!OPENROUTER_API_KEY) {
 
 export const openRouterClient = axios.create({
   baseURL: "https://openrouter.ai/api/v1",
+  timeout: 30000,
   headers: {
     Authorization: `Bearer ${OPENROUTER_API_KEY}`,
     "Content-Type": "application/json",

@@ -14,7 +14,7 @@ export class LLMService {
   public async getCompletion(prompt: string): Promise<LLMResponse> {
     try {
       const response = await openRouterClient.post("/chat/completions", {
-        model: "openrouter/free", // You can change this to any preferred model
+        model: "nvidia/nemotron-3-ultra-550b-a55b:free", // You can change this to any preferred model
         messages: [
           {
             role: "user",

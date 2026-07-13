@@ -1,95 +1,103 @@
+import { PrismaClient } from "@prisma/client";
+import { PrismaPg } from "@prisma/adapter-pg";
+import pg from "pg";
+import Redis from "ioredis";
+import dotenv from "dotenv";
+import { randomUUID } from "crypto";
 import { EmbeddingService } from "./embedding.service";
 import { LLMService } from "./llm.service";
-import { CacheRepository } from "../repositories/cache.repository";
 
-export interface CacheQueryResult {
-  source: "cache_semantic" | "llm_live";
-  response: string;
-  similarity?: number;
-  savings?: {
-    tokensSaved: number;
-  };
-}
+dotenv.config();
 
 export class CacheService {
+  private prisma: PrismaClient;
+  private redis: Redis;
   private embeddingService: EmbeddingService;
   private llmService: LLMService;
-  private cacheRepository: CacheRepository;
 
   constructor() {
+    const databaseUrl = process.env.DATABASE_URL;
+    if (!databaseUrl) throw new Error("Missing DATABASE_URL");
+
+    const pool = new pg.Pool({ connectionString: databaseUrl });
+    const adapter = new PrismaPg(pool);
+    this.prisma = new PrismaClient({ adapter });
+
+    this.redis = new Redis(process.env.REDIS_URL || "redis://localhost:6379", {
+      maxRetriesPerRequest: null,
+    });
+    this.redis.on("error", (err) => {
+      console.error("[Redis] Connection error dropped:", err.message);
+    });
+
     this.embeddingService = new EmbeddingService();
     this.llmService = new LLMService();
-    this.cacheRepository = new CacheRepository();
   }
 
-  /**
-   * Orchestrates the semantic cache lookup and LLM fallback flow
-   */
-  public async handleRequest(
-    prompt: string,
-    threshold = 0.92,
-  ): Promise<CacheQueryResult> {
-    // 1. Generate embedding for the incoming prompt
-    const { embedding } = await this.embeddingService.generate(prompt);
-
-    // 2. Search for semantically similar prompts in Neon Database
-    const cacheHit = await this.cacheRepository.findSimilar(
-      embedding,
-      threshold,
-    );
-
-    if (cacheHit) {
-      // Async fire-and-forget to increment hit count without blocking the response
-      this.cacheRepository.incrementHit(cacheHit.id).catch(console.error);
-
+  public async handleRequest(prompt: string, threshold: number) {
+    const exactCache = await this.redis.get(prompt);
+    if (exactCache) {
       return {
-        source: "cache_semantic",
-        response: cacheHit.response,
-        similarity: cacheHit.similarity,
-        savings: {
-          tokensSaved: cacheHit.tokenInput,
-        },
+        source: "cache_exact_redis",
+        response: exactCache,
+        savings: { comment: "100% network & embedding bypass" },
       };
     }
 
-    // 3. Cache Miss: Request full completion from LLM provider
-    const llmResult = await this.llmService.getCompletion(prompt);
+    // ganti axios.post manual -> pakai EmbeddingService
+    const { embedding: promptEmbedding, tokens: embeddingTokens } =
+      await this.embeddingService.generate(prompt);
+    const embeddingString = `[${promptEmbedding.join(",")}]`;
 
-    // 4. Background Processing: Save new data to cache asynchronously
-    this.saveToCacheBackground(
-      prompt,
-      llmResult.response,
-      embedding,
-      llmResult.tokenInput,
-      llmResult.tokenOutput,
-    );
+    const results: any[] = await this.prisma.$queryRaw`
+      SELECT id, prompt, response, 1 - (embedding <=> ${embeddingString}::vector) AS similarity
+      FROM "prompt_caches"
+      WHERE 1 - (embedding <=> ${embeddingString}::vector) >= ${threshold}
+      ORDER BY similarity DESC
+      LIMIT 1
+    `;
+
+    if (results.length > 0) {
+      const semanticMatch = results[0];
+      try {
+        await this.redis.set(prompt, semanticMatch.response, "EX", 3600);
+      } catch (redisError) {
+        console.error(
+          "Failed to write to Redis during Semantic Hit:",
+          redisError,
+        );
+      }
+
+      return {
+        source: "cache_semantic_neon",
+        response: semanticMatch.response,
+        similarity: Number(semanticMatch.similarity),
+        savings: { embeddingTokensUsed: embeddingTokens },
+      };
+    }
+
+    // ganti axios.post manual -> pakai LLMService
+    const {
+      response: aiAnswer,
+      tokenInput,
+      tokenOutput,
+    } = await this.llmService.getCompletion(prompt);
+
+    await this.prisma.$executeRaw`
+  INSERT INTO "prompt_caches" (id, prompt, response, embedding, "tokenInput", "tokenOutput", "updatedAt")
+  VALUES (${randomUUID()}, ${prompt}, ${aiAnswer}, ${embeddingString}::vector, ${tokenInput}, ${tokenOutput}, NOW())
+`;
+
+    try {
+      await this.redis.set(prompt, aiAnswer, "EX", 3600);
+    } catch (redisError) {
+      console.error("Failed to write to Redis during LLM Live:", redisError);
+    }
 
     return {
       source: "llm_live",
-      response: llmResult.response,
+      response: aiAnswer,
+      usage: { tokenInput, tokenOutput },
     };
-  }
-
-  /**
-   * Asynchronously saves the interaction to Neon Database in the background
-   */
-  private saveToCacheBackground(
-    prompt: string,
-    response: string,
-    embedding: number[],
-    tokenInput: number,
-    tokenOutput: number,
-  ): void {
-    this.cacheRepository
-      .save({
-        prompt,
-        response,
-        embedding,
-        tokenInput,
-        tokenOutput,
-      })
-      .catch((err) =>
-        console.error("Failed to save semantic cache in background:", err),
-      );
   }
 }
